@@ -114,6 +114,7 @@ function createImageHarness(
   options: {
     cwd?: string;
     registryCredentials?: string | undefined;
+    providers?: Record<string, { baseUrl: string; apiKey?: string }>;
     imageConfig?: Partial<typeof _test.DEFAULT_IMAGE_CONFIG>;
   } = {},
 ): ImageHarness {
@@ -139,7 +140,18 @@ function createImageHarness(
       getSessionName: vi.fn(() => undefined),
     },
     modelRegistry: {
-      getApiKeyForProvider: vi.fn(() => Promise.resolve(options.registryCredentials)),
+      getAll: vi.fn(() =>
+        Object.entries(options.providers ?? {}).map(([provider, { baseUrl }]) => ({
+          provider,
+          id: "gpt-5.5",
+          baseUrl,
+        })),
+      ),
+      getApiKeyForProvider: vi.fn(async (provider: string) =>
+        provider === "openai-codex"
+          ? options.registryCredentials
+          : options.providers?.[provider]?.apiKey,
+      ),
       isUsingOAuth: vi.fn(() => true),
     },
     getContextUsage: vi.fn(() => ({ contextWindow: 0, percent: 0 })),
@@ -271,6 +283,39 @@ describe("openai_image tool execution", () => {
       outputFormat: "png",
       savedPath: undefined,
     });
+  });
+
+  test("does not fall back to Codex when the image gateway key is missing (#22781)", async () => {
+    const fetchMock = stubFetch(codexImageResponse());
+    const harness = createImageHarness({
+      registryCredentials: JSON.stringify({ access: "test-access", accountId: "acct_test" }),
+      providers: { cliproxyapi: { baseUrl: "https://gateway.example/v1" } },
+    });
+
+    await expect(executeImageTool(harness, { prompt: "draw" })).rejects.toThrow(
+      'Image provider "cliproxyapi" has no API key in pi.',
+    );
+    expect(harness.ctx.modelRegistry.getApiKeyForProvider).toHaveBeenCalledExactlyOnceWith(
+      "cliproxyapi",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("does not fall back to Codex when the image gateway rejects its key (#22781)", async () => {
+    const fetchMock = stubFetch(new Response(null, { status: 401 }));
+    const harness = createImageHarness({
+      registryCredentials: JSON.stringify({ access: "test-access", accountId: "acct_test" }),
+      providers: { cliproxyapi: { baseUrl: "https://gateway.example/v1", apiKey: "bad-key" } },
+    });
+
+    await expect(executeImageTool(harness, { prompt: "draw" })).rejects.toThrow(
+      "cliproxyapi image request failed (401).",
+    );
+    expect(harness.ctx.modelRegistry.getApiKeyForProvider).toHaveBeenCalledExactlyOnceWith(
+      "cliproxyapi",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://gateway.example/v1/images/generations");
   });
 
   test("maps legacy chat models to the default image model", async () => {
