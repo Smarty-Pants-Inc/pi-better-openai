@@ -10,12 +10,14 @@ import {
   CODEX_AUTH_REQUIRED,
   extractAccountIdFromJwt,
   requireCodexCredentials,
-  type CodexCredentialsWithSource,
+  type CodexCredentials,
 } from "./codex-auth.ts";
 import { maskIdentifier, sanitizeDiagnosticError } from "./format.ts";
 import { piAgentDir, resolveUserPath } from "./paths.ts";
 import { registerOptionalTool, type OptionalTool } from "./optional-tool.ts";
+import { resolveProviderRoute } from "./provider-route.ts";
 
+const IMAGE_GATEWAY_PROVIDER = "cliproxyapi";
 const OPENAI_IMAGE_TOOL = "openai_image";
 const OPENAI_IMAGE_COMMAND = "openai-image";
 const CODEX_IMAGES_BASE_URL = "https://chatgpt.com/backend-api/codex/images";
@@ -57,13 +59,12 @@ const TOOL_PARAMS = {
     },
     model: {
       type: "string",
-      description:
-        "GPT Image model for the standalone Codex Images API. Defaults to the configured image model.",
+      description: "GPT Image model. Defaults to the configured image model.",
     },
     outputFormat: {
       type: "string",
       enum: IMAGE_OUTPUT_FORMATS,
-      description: "Returned image format; JPEG and WebP are converted locally from Codex PNG.",
+      description: "Returned image format; JPEG and WebP are converted locally.",
     },
     save: {
       type: "string",
@@ -85,8 +86,6 @@ type ToolParams = {
   save?: ImageSaveMode;
   saveDir?: string;
 };
-
-type CodexImageCredentials = CodexCredentialsWithSource;
 
 type ImageInput = {
   path: string;
@@ -124,11 +123,47 @@ export type ImageGenerationDebug = {
   lastError?: string;
 };
 
-async function getCredentials(
-  ctx: ExtensionContext,
-  signal?: AbortSignal,
-): Promise<CodexImageCredentials> {
-  return requireCodexCredentials(ctx, "/openai-image", CODEX_AUTH_REQUIRED, signal);
+type ImageCredentials = CodexCredentials & { source: string };
+
+type ImageRoute = {
+  endpoint: string;
+  gateway: boolean;
+  getCredentials(signal?: AbortSignal): Promise<ImageCredentials>;
+};
+
+function resolveImageRoute(ctx: ExtensionContext): ImageRoute {
+  // Check all models, not just authenticated ones: a missing key must not trigger fallback.
+  if (!ctx.modelRegistry?.getAll?.().some((model) => model.provider === IMAGE_GATEWAY_PROVIDER)) {
+    return {
+      endpoint: CODEX_IMAGES_BASE_URL,
+      gateway: false,
+      getCredentials: (signal) =>
+        requireCodexCredentials(ctx, "/openai-image", CODEX_AUTH_REQUIRED, signal),
+    };
+  }
+
+  const provider = resolveProviderRoute(ctx, IMAGE_GATEWAY_PROVIDER);
+  return {
+    endpoint: `${provider.baseUrl}/v1/images`,
+    gateway: true,
+    async getCredentials(signal) {
+      signal?.throwIfAborted();
+      const credentials = signal
+        ? await new Promise<CodexCredentials | undefined>((resolve, reject) => {
+            const abort = () => reject(signal.reason);
+            signal.addEventListener("abort", abort, { once: true });
+            void provider
+              .getCredentials()
+              .then(resolve, reject)
+              .finally(() => signal.removeEventListener("abort", abort));
+          })
+        : await provider.getCredentials();
+      if (!credentials?.accessToken.trim()) {
+        throw new Error(`Image provider "${IMAGE_GATEWAY_PROVIDER}" has no API key in pi.`);
+      }
+      return { ...credentials, source: `provider:${IMAGE_GATEWAY_PROVIDER}` };
+    },
+  };
 }
 
 function resolveModel(params: Pick<ToolParams, "model">, cfg: ResolvedConfig): string {
@@ -270,6 +305,7 @@ function buildRequest(
   model: string,
   cfg: ResolvedConfig,
   images: ImageInput[],
+  gatewayEndpoint?: string,
 ): StandaloneImageRequest {
   const { action: requestedAction } = resolveImageConfig(cfg, params);
   const action: ConcreteImageAction =
@@ -281,15 +317,15 @@ function buildRequest(
 
   const common = {
     prompt: params.prompt,
-    background: "auto",
     model,
-    quality: "auto",
-    size: "auto",
+    ...(gatewayEndpoint
+      ? { quality: "low", size: "1024x1024" }
+      : { background: "auto", quality: "auto", size: "auto" }),
   };
   if (action === "edit") {
     return {
       action,
-      endpoint: CODEX_IMAGE_EDITS_URL,
+      endpoint: gatewayEndpoint ? `${gatewayEndpoint}/edits` : CODEX_IMAGE_EDITS_URL,
       body: {
         images: images.map((image) => ({
           image_url: `data:${image.mimeType};base64,${image.data}`,
@@ -298,7 +334,11 @@ function buildRequest(
       },
     };
   }
-  return { action, endpoint: CODEX_IMAGE_GENERATIONS_URL, body: common };
+  return {
+    action,
+    endpoint: gatewayEndpoint ? `${gatewayEndpoint}/generations` : CODEX_IMAGE_GENERATIONS_URL,
+    body: common,
+  };
 }
 
 function dataUrlParts(value: string, fallbackMimeType: string): { data: string; mimeType: string } {
@@ -388,7 +428,7 @@ function isImageContent(
   );
 }
 
-async function requestCodexImage(
+async function requestImage(
   params: ToolParams,
   ctx: ExtensionContext,
   cfg: ResolvedConfig,
@@ -403,25 +443,35 @@ async function requestCodexImage(
   const timeoutSignal = AbortSignal.timeout(cfg.image.timeoutMs);
   const baseSignal = requestSignal ?? ctx.signal;
   const signal = baseSignal ? AbortSignal.any([baseSignal, timeoutSignal]) : timeoutSignal;
-  const credentials = await getCredentials(ctx, signal);
+  const route = resolveImageRoute(ctx);
+  const credentials = await route.getCredentials(signal);
   const images = await readImageInputs(params.images, cwd);
-  const request = buildRequest(params, model, cfg, images);
+  const gatewayEndpoint = route.gateway ? route.endpoint : undefined;
+  const request = buildRequest(params, model, cfg, images, gatewayEndpoint);
   const requestId = randomUUID();
   const response = await fetch(request.endpoint, {
     method: "POST",
     headers: {
       authorization: `Bearer ${credentials.accessToken}`,
-      "chatgpt-account-id": credentials.accountId,
       accept: "application/json",
       "content-type": "application/json",
-      originator: "codex_cli_rs",
-      "User-Agent": "codex_cli_rs/0.0.0 (pi-better-openai)",
-      "x-codex-image-turn-id": requestId,
+      ...(route.gateway
+        ? {}
+        : {
+            "chatgpt-account-id": credentials.accountId,
+            originator: "codex_cli_rs",
+            "User-Agent": "codex_cli_rs/0.0.0 (pi-better-openai)",
+            "x-codex-image-turn-id": requestId,
+          }),
     },
+    redirect: route.gateway ? "error" : undefined,
     body: JSON.stringify(request.body),
     signal,
   });
   if (!response.ok) {
+    if (route.gateway) {
+      throw new Error(`${IMAGE_GATEWAY_PROVIDER} image request failed (${response.status}).`);
+    }
     const statusText = response.statusText
       ? ` ${sanitizeDiagnosticError(response.statusText, 120)}`
       : "";
@@ -452,7 +502,7 @@ function displayPath(path: string): string {
 
 function resultText(result: CodexImageResult): string {
   const parts = [
-    `Generated image using the OpenAI Codex Images API with ${result.model}.`,
+    `Generated image with ${result.model}.`,
     `Action: ${result.action}.`,
     `Prompt: ${result.prompt}`,
   ];
@@ -476,7 +526,7 @@ export function registerOpenAIImage(
     try {
       lastStatus = "requesting";
       lastError = undefined;
-      const result = await requestCodexImage(params, ctx, getConfig(ctx), requestSignal);
+      const result = await requestImage(params, ctx, getConfig(ctx), requestSignal);
       lastStatus = `completed (${result.id})`;
       return result;
     } catch (error) {
@@ -488,9 +538,11 @@ export function registerOpenAIImage(
 
   async function getDebug(ctx: ExtensionContext): Promise<ImageGenerationDebug> {
     const cfg = getConfig(ctx);
-    let credentials: CodexImageCredentials | undefined;
+    let route: ImageRoute | undefined;
+    let credentials: ImageCredentials | undefined;
     try {
-      credentials = await getCredentials(ctx);
+      route = resolveImageRoute(ctx);
+      credentials = await route.getCredentials();
     } catch {
       credentials = undefined;
     }
@@ -498,7 +550,7 @@ export function registerOpenAIImage(
       authFound: credentials !== undefined,
       authSource: credentials?.source,
       accountId: maskIdentifier(credentials?.accountId),
-      endpoint: CODEX_IMAGES_BASE_URL,
+      endpoint: route?.endpoint ?? `provider "${IMAGE_GATEWAY_PROVIDER}"`,
       defaultModel: cfg.image.defaultModel,
       defaultSave: cfg.image.defaultSave,
       enabled: cfg.image.enabled,
@@ -560,7 +612,7 @@ export function registerOpenAIImage(
   });
 
   pi.registerCommand(OPENAI_IMAGE_COMMAND, {
-    description: "Generate an image with the standalone OpenAI Codex Images API",
+    description: "Generate an image with OpenAI GPT Image",
     handler: async (args, ctx) => {
       const prompt = args.trim();
       if (!prompt) {
@@ -585,8 +637,8 @@ export function registerOpenAIImage(
     name: OPENAI_IMAGE_TOOL,
     label: "OpenAI image",
     description:
-      "Generate or edit images through the standalone Codex Images API using OpenAI subscription auth. Supports local reference/edit images and saves to the project by default.",
-    promptSnippet: "Generate or edit raster images via OpenAI Codex subscription auth.",
+      "Generate or edit images with OpenAI GPT Image. Supports local reference/edit images and saves to the project by default.",
+    promptSnippet: "Generate or edit raster images with OpenAI GPT Image.",
     promptGuidelines: [
       "Use openai_image when the user asks to generate or edit a raster image, photo, illustration, mockup, texture, sprite, or bitmap asset.",
       "Pass the user's image prompt verbatim. Do not embellish, rewrite, add camera/style details, or add negative prompt terms unless the user explicitly asks you to refine the prompt.",
@@ -600,7 +652,7 @@ export function registerOpenAIImage(
         content: [
           {
             type: "text",
-            text: `Requesting OpenAI Codex image via ${model}...`,
+            text: `Requesting OpenAI image via ${model}...`,
           },
         ],
         details: undefined,
